@@ -1,0 +1,136 @@
+sched/idle, arm64: poll before halting an idle vCPU when idle periods are short
+
+On Hypervisor.framework a vCPU in WFI is a host thread in pthread_cond_wait(). Waking
+it takes a trapped ICC_SGI1R_EL1 write, pthread_cond_signal() and a host thread
+wakeup, for every task woken on another CPU.
+
+Define TIF_POLLING_NRFLAG for arm64, so the scheduler wakes a polling idle CPU by
+setting TIF_NEED_RESCHED without an IPI, and let the idle loop poll for up to
+idle_poll_us before it halts, on CPUs whose recent idle periods were mostly shorter
+than that. idle_poll_cpus limits how many CPUs poll at once. Both are boot parameters
+and writable in /sys/module/kernel/parameters. The default is off: halt at once.
+---
+--- a/arch/arm64/include/asm/thread_info.h
++++ b/arch/arm64/include/asm/thread_info.h
+@@ -74,6 +74,7 @@
+ #define TIF_SECCOMP		11	/* syscall secure computing */
+ #define TIF_SYSCALL_EMU		12	/* syscall emulation active */
+ #define TIF_PATCH_PENDING	13	/* pending live patching update */
++#define TIF_POLLING_NRFLAG	16	/* idle task polls TIF_NEED_RESCHED */
+ #define TIF_MEMDIE		18	/* is terminating due to OOM killer */
+ #define TIF_FREEZE		19
+ #define TIF_RESTORE_SIGMASK	20
+@@ -100,6 +101,7 @@
+ #define _TIF_SECCOMP		(1 << TIF_SECCOMP)
+ #define _TIF_SYSCALL_EMU	(1 << TIF_SYSCALL_EMU)
+ #define _TIF_PATCH_PENDING	(1 << TIF_PATCH_PENDING)
++#define _TIF_POLLING_NRFLAG	(1 << TIF_POLLING_NRFLAG)
+ #define _TIF_UPROBE		(1 << TIF_UPROBE)
+ #define _TIF_SINGLESTEP		(1 << TIF_SINGLESTEP)
+ #define _TIF_32BIT		(1 << TIF_32BIT)
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -9,6 +9,8 @@
+ #include <linux/cpuidle.h>
+ #include <linux/suspend.h>
+ #include <linux/livepatch.h>
++#include <linux/moduleparam.h>
++#include <linux/sched/clock.h>
+ #include "sched.h"
+ #include "smp.h"
+ 
+@@ -53,7 +55,70 @@
+ }
+ __setup("hlt", cpu_idle_nopoll_setup);
+ #endif /* CONFIG_GENERIC_IDLE_POLL_SETUP */
++
++/*
++ * Polling before halting, for guests whose hypervisor makes a halt expensive: a halted
++ * vCPU is a blocked host thread, and waking it costs a trapped SGI and a host thread
++ * wakeup. A polling CPU is woken by a store to its thread flags (TIF_POLLING_NRFLAG).
++ *
++ * idle_poll_us: how long to poll, in microseconds; 0 (default) halts at once.
++ * idle_poll_cpus: how many CPUs may poll at the same time; 0 is no limit.
++ *
++ * A CPU polls only while most of its last eight idle periods were shorter than
++ * idle_poll_us. It is all or nothing: a poll that gives up just before the work arrives
++ * costs both the poll and the halt.
++ */
++static unsigned int idle_poll_us __read_mostly;
++core_param(idle_poll_us, idle_poll_us, uint, 0644);
++static unsigned int idle_poll_cpus __read_mostly;
++core_param(idle_poll_cpus, idle_poll_cpus, uint, 0644);
++
++static atomic_t idle_pollers = ATOMIC_INIT(0);
++/* One bit per idle period, newest lowest: set if it was shorter than idle_poll_us. */
++static DEFINE_PER_CPU(u8, idle_poll_history);
++
++/*
++ * Runs once per switch to the idle task, before the tick is stopped: interrupts are on,
++ * RCU is watching and the polling flag is set. Returns when the idle period started, or
++ * 0 if polling is off.
++ */
++static u64 idle_poll_enter(void)
++{
++	u64 limit = (u64)READ_ONCE(idle_poll_us) * NSEC_PER_USEC;
++	unsigned int max = READ_ONCE(idle_poll_cpus);
++	u64 start;
++
++	if (!limit)
++		return 0;
+ 
++	start = local_clock();
++	if (hweight8(__this_cpu_read(idle_poll_history)) <= 4)
++		return start;
++
++	if (atomic_inc_return(&idle_pollers) <= max || !max) {
++		while (!need_resched() && local_clock() - start < limit)
++			cpu_relax();
++	}
++	atomic_dec(&idle_pollers);
++
++	return start;
++}
++
++/* The idle period is over, polled or halted: remember whether it was short. */
++static void idle_poll_exit(u64 start)
++{
++	u64 limit = (u64)READ_ONCE(idle_poll_us) * NSEC_PER_USEC;
++	u8 history;
++
++	if (!start)
++		return;
++
++	history = __this_cpu_read(idle_poll_history) << 1;
++	if (local_clock() - start < limit)
++		history |= 1;
++	__this_cpu_write(idle_poll_history, history);
++}
++
+ static noinline int __cpuidle cpu_idle_poll(void)
+ {
+ 	instrumentation_begin();
+@@ -279,6 +344,7 @@
+ {
+ 	int cpu = smp_processor_id();
+ 	bool got_tick = false;
++	u64 poll_start;
+ 
+ 	if (cpu_is_offline(cpu)) {
+ 		local_irq_disable();
+@@ -304,6 +370,7 @@
+ 
+ 	__current_set_polling();
+ 	tick_nohz_idle_enter();
++	poll_start = idle_poll_enter();
+ 
+ 	while (!need_resched()) {
+ 
+@@ -366,6 +433,7 @@
+ 	 * an IPI to fold the state for us.
+ 	 */
+ 	preempt_set_need_resched();
++	idle_poll_exit(poll_start);
+ 	tick_nohz_idle_exit();
+ 	__current_clr_polling();
+ 
